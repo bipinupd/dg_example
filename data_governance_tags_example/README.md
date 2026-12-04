@@ -25,7 +25,7 @@ BigQuery dataset, location, and tag parent ID**.
 | `raw_customers.csv` & `raw_orders.csv` | `../common/seeds/` | Seed tables (`dbt seed`) | Attaching `data_governance_tags` directly on ingestion seed tables via `properties.yml` |
 | `stg_customers.sql` & `stg_orders.sql` | `../common/models/staging/` | Views | Column hygiene (`TRIM` preserving case, `SAFE_CAST`, `COALESCE` + `SAFE.PARSE_DATE`) + views with **descriptions only** |
 | `dim_customers.sql` | `../common/models/marts/` | Table | Top-level scalar columns using **two distinct Tag Keys** + hierarchical leaf values (`email`, `ssn` under `pii`) |
-| `fct_customer_profiles.sql` | `models/marts/` *(Core-specific)* | Incremental (`merge`) | **1-level `STRUCT`** (`profile.work_email`), **2-level `STRUCT<STRUCT>`** (`profile.identity.ssn`), **repeated `ARRAY<STRUCT>`** (`order_events.actor_email`), description-only parent `STRUCT`, and **explicit tag clearing** (`data_governance_tags: {}`) |
+| `fct_customer_profiles.sql` | `models/marts/` *(Core-specific)* | Incremental (`merge`) | **1-level `STRUCT`** (`profile.work_email`), **2-level `STRUCT<STRUCT>`** (`profile.identity.ssn`), **repeated `ARRAY<STRUCT>`** (`order_events.actor_email`), description-only parent `STRUCT`, and **explicit tag clearing** (`data_governance_tags: []`) |
 | `dim_customers_contracted.sql` | `models/marts/` *(Core-specific)* | Table (`contract: {enforced: true}`) | Combining strict dbt Model Contracts (`data_type`) with top-level and nested `STRUCT` leaf `data_governance_tags` |
 | `v_customers_public.sql` | `../common/models/marts/` | View | Public non-PII analytics view coexisting cleanly with project-wide `persist_docs: {columns: true}` |
 | `customers_snapshot.sql` | `snapshots/` *(Core-specific)* | SCD Type 2 Snapshot (`dbt snapshot`) | SQL `{% snapshot %}` persisting `data_governance_tags` on snapshot table columns |
@@ -74,36 +74,39 @@ make compile PROJECT=my-gcp-project DATASET=my_dgt_demo
 
 ## YAML Contract & Rules
 
-Because BigQuery Data Governance Tag keys have the form `<parent_id>/<tag_key>`
-and `dbt-core` 1.x renders Jinja in YAML dict *values* (not dict *keys*), this
-project uses native Jinja dict rendering so `GCP_PROJECT_ID` / `DGT_PARENT_ID`
-stay 100% configurable:
+Both `dbt-bigquery` (Core 1.x) and `dbt` v2 / Fusion accept either a single
+`{key, value}` mapping or a list of `{key, value}` mappings (`[{key, value}]`).
+Separating `key:` and `value:` lets Jinja render natively in **both** the tag
+key and tag value (no full-dict expression workarounds):
 
 ```yaml
 columns:
+  # Single-tag dict form
   - name: email
     description: "Customer primary email address"
-    data_governance_tags: "{{ { ((var('dgt_parent_id') or env_var('DGT_PARENT_ID', '') or target.database) ~ '/' ~ (var('dgt_class_key_name') or env_var('DGT_CLASS_KEY_NAME', '') or 'dbt_dgt_e2e_class')): var('dgt_email_tag_value') } }}"
-```
-
-If your Organization ID or governance project is static, you can also use plain
-literal YAML keys:
-
-```yaml
-columns:
-  - name: email
     data_governance_tags:
-      123456789012/data_classification: email
+      key: "{{ (var('dgt_parent_id') or env_var('DGT_PARENT_ID', '') or target.database) ~ '/' ~ (var('dgt_class_key_name') or env_var('DGT_CLASS_KEY_NAME', '') or 'dbt_dgt_e2e_class') }}"
+      value: "{{ var('dgt_email_tag_value') }}"
+
+  # List form (forward-compatible if BigQuery raises its per-column tag quota)
+  - name: ssn
+    data_governance_tags:
+      - key: "123456789012/data_classification"
+        value: ssn
+
+  # Explicit clear (`[]` canonical; `{}` also accepted)
+  - name: public_display_note
+    data_governance_tags: []
 ```
 
 ### Key BigQuery & Adapter Rules
 
 1. **Enable `persist_docs.columns: true`:** Configured globally in `dbt_project.yml` for models, seeds, and snapshots so `dbt-bigquery` patches column metadata and tags after materialization.
 2. **Leaf `shortName` values only:** For hierarchical tags (`pii -> email`), always specify `email` — never `pii/email` (rejected with a fast-fail `CompilationError`).
-3. **One tag per column:** BigQuery allows at most 1 Data Governance Tag per column, though sibling columns in the same table can use different Tag Keys (see `dim_customers`).
+3. **Strict `{key, value}` shape & unique keys:** Each entry must contain exact keys `key` (`<parent_id>/<tag_key>`, single `/`, no whitespace) and `value` (non-empty trimmed leaf `shortName`). Duplicate keys on the same column are rejected.
 4. **No tags on views or `STRUCT` parents:** Attach tags only to table columns and leaf subfields (`profile.identity.ssn`), never on `VIEW` models or parent `RECORD`/`STRUCT` columns.
 5. **Mutual exclusivity with legacy `policy_tags`:** Never specify both `policy_tags` and `data_governance_tags` on the same column. To migrate an existing incremental model in place without `--full-refresh`, replace `policy_tags` with `data_governance_tags` in `schema.yml` and run `dbt run` — `dbt-bigquery` swaps them atomically in a single `tables.patch` call.
-6. **Clearing tags:** Set `data_governance_tags: {}` to explicitly clear tags on both `dbt-bigquery` (1.x) and `dbt` v2 / Fusion (or omit the property on `dbt-bigquery` 1.x to remove implicitly).
+6. **Clearing tags:** Set `data_governance_tags: []` (canonical; `{}` is also accepted) to explicitly clear tags on both `dbt-bigquery` (1.x) and `dbt` v2 / Fusion while preserving existing column descriptions (or omit the property on `dbt-bigquery` 1.x to remove implicitly).
 
 ---
 
@@ -233,5 +236,5 @@ make teardown-gcp PROJECT=my-gcp-project DATASET=my_dgt_demo
 
 ## dbt Core 1.x (`dbt-bigquery`) vs dbt v2 / Fusion Notes
 
-- **`dbt-bigquery` (`dbt-adapters` 1.x):** Uses BigQuery REST `tables.patch` inside `update_columns`. Supports top-level columns, arbitrary-depth nested `STRUCT` & repeated `ARRAY<STRUCT>` leaf fields, implicit & explicit (`{}`) tag removal, and single-call atomic `policy_tags` <-> `data_governance_tags` migration swaps.
-- **`dbt` v2 / Fusion:** Uses a single batched `ALTER TABLE ... ALTER COLUMN ... SET OPTIONS (data_governance_tags=[...])` DDL statement. Supports top-level table columns and explicit `{}` clearing (`data_governance_tags=[]`); nested `STRUCT` leaf paths are rejected cleanly due to BigQuery `ALTER COLUMN` DDL constraints (omit nested leaf tags in `fct_customer_profiles` and `dim_customers_contracted` if targeting Fusion DDL-only mode).
+- **`dbt-bigquery` (`dbt-adapters` 1.x):** Uses BigQuery REST `tables.patch` inside `update_columns`. Supports top-level columns, arbitrary-depth nested `STRUCT` & repeated `ARRAY<STRUCT>` leaf fields, implicit & explicit (`[]` / `{}`) tag removal, and single-call atomic `policy_tags` <-> `data_governance_tags` migration swaps.
+- **`dbt` v2 / Fusion:** Renders `OPTIONS(data_governance_tags=[(...)])` directly inside `CREATE TABLE` DDL under `contract: {enforced: true}` (supporting both top-level columns and nested `STRUCT` / `ARRAY<STRUCT>` leaf fields), and persists top-level column updates in place via a single batched `ALTER TABLE ... ALTER COLUMN ... SET OPTIONS` statement (with explicit `[]` / `{}` clearing and 3-step rollback to `policy_tags`). See [`../fusion_data_governance_tags_example/README.md`](../fusion_data_governance_tags_example/README.md).

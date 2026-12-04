@@ -52,15 +52,18 @@ help:
 	@echo "  make compile | seed | run | snapshot | test | audit | all | verify-gcp | teardown-gcp"
 
 build-fusion:
-	cargo build --manifest-path "$(FUSION_REPO)/Cargo.toml" --release -p dbt-sa-cli --bin dbt
+	cd "$(FUSION_REPO)" && cargo build --release -p dbt-sa-cli --bin dbt
 
 build-fusion-debug:
-	cargo build --manifest-path "$(FUSION_REPO)/Cargo.toml" -p dbt-sa-cli --bin dbt
+	cd "$(FUSION_REPO)" && cargo build -p dbt-sa-cli --bin dbt
 
 test-fusion-rust:
-	cargo test --manifest-path "$(FUSION_REPO)/Cargo.toml" -p dbt-schemas data_governance_tags
-	cargo test --manifest-path "$(FUSION_REPO)/Cargo.toml" -p dbt-adapter --lib update_columns
-	cargo test --manifest-path "$(FUSION_REPO)/Cargo.toml" -p dbt-loader --test main data_governance_tags
+	cd "$(FUSION_REPO)" && cargo test -p dbt-schemas data_governance_tags
+	cd "$(FUSION_REPO)" && cargo test -p dbt-schemas test_dbt_column_serialize_omits_none_and_normalizes_to_list
+	cd "$(FUSION_REPO)" && cargo test -p dbt-parser data_governance_tags
+	cd "$(FUSION_REPO)" && cargo test -p dbt-adapter --lib render_raw_columns_constraints
+	cd "$(FUSION_REPO)" && cargo test -p dbt-adapter --lib update_columns
+	cd "$(FUSION_REPO)" && cargo test -p dbt-loader --test main data_governance_tags
 
 # Renders exact Fusion ALTER TABLE DDL directly from $(FUSION_REPO)/.../adapters.sql
 # using target/manifest.json (`dbt parse` is 100% offline and needs no GCP auth).

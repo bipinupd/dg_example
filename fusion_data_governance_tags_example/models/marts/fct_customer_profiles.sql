@@ -10,13 +10,14 @@
 -- Incremental customer profile table designed specifically for dbt v2 / Fusion:
 --   1. Incremental merge avoids drop-and-recreate untagged exposure windows.
 --   2. Sensitive fields (`primary_email`, `work_email`, `ssn`, `latest_actor_email`)
---      are modeled as TOP-LEVEL columns because BigQuery's `ALTER COLUMN` DDL
---      (used by dbt v2 / Fusion) does not accept dotted nested STRUCT paths.
+--      are modeled as TOP-LEVEL columns so in-place incremental updates work via
+--      BigQuery's batched `ALTER COLUMN` DDL (nested STRUCT leaf tags are
+--      demonstrated on the contract-enforced `dim_customers_contracted` table).
 --   3. Non-PII metadata lives inside `profile_metadata` (a STRUCT column with a
 --      description only — proving Fusion's `record_names` detection permits
---      STRUCT descriptions while rejecting tags on STRUCT parents/dotted paths).
---   4. `public_display_note` uses `data_governance_tags: {}` to demonstrate
---      Fusion's explicit tag clearing (`data_governance_tags=[]`).
+--      STRUCT descriptions while rejecting tags directly on STRUCT parents).
+--   4. `public_display_note` uses `data_governance_tags: []` to demonstrate
+--      Fusion's explicit tag clearing (`data_governance_tags=[]`; `{}` also works).
 
 WITH latest_order_actor AS (
     SELECT

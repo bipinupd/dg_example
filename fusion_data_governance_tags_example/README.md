@@ -11,9 +11,10 @@ hardcoded GCP project IDs or BigQuery dataset names**.
 > (`../common/scripts/manage_gcp_tags.py`), and Make targets
 > (`../common/make/common.mk`) live in [`../common`](../common/dbt_project.yml)
 > and are imported automatically via `packages.yml` (`local: ../common` / `dbt deps`).
-> This folder contains **only** dbt v2 / Fusion-specific assets (top-level PII
-> modeling + described-only `STRUCT`, top-level model contract, YAML snapshot,
-> Fusion `BigqueryDbConfig` profile, and `scripts/preview_fusion_ddl.py`).
+> This folder contains **only** dbt v2 / Fusion-specific assets (incremental
+> top-level PII + described-only `STRUCT`, contracted nested `STRUCT` leaf tags
+> rendered in `CREATE TABLE` DDL, YAML snapshot, Fusion `BigqueryDbConfig`
+> profile, and `scripts/preview_fusion_ddl.py`).
 
 ---
 
@@ -21,9 +22,15 @@ hardcoded GCP project IDs or BigQuery dataset names**.
 
 Unlike `dbt-bigquery` 1.x (which uses BigQuery REST `tables.patch` inside Python
 `update_columns`), **dbt v2 / Fusion** deserializes `data_governance_tags` as a
-first-class typed field (`Option<IndexMap<String, String>>` in `dbt-schemas` —
-zero `CustomKeyInObjectDeprecation` warnings!) and persists tags inside
-`bigquery__persist_docs` via a **single batched BigQuery DDL statement**:
+first-class typed field (`Option<Vec<DataGovernanceTag>>` with
+`DataGovernanceTag { key, value }` and `DataGovernanceTagOrList` JSON Schema —
+zero `CustomKeyInObjectDeprecation` warnings!) and persists tags through **two
+complementary BigQuery DDL paths**:
+
+1. **Enforced-contract `CREATE TABLE` DDL (top-level + nested `STRUCT` / `ARRAY<STRUCT>` leaves):**
+   Under `contract: {enforced: true}`, Fusion renders `options(data_governance_tags=[(...)])` directly in the `CREATE TABLE` column schema (including nested `STRUCT<...>` fields like `dim_customers_contracted.identity.ssn`).
+2. **Batched `ALTER TABLE ... ALTER COLUMN` DDL (top-level columns):**
+   Inside `bigquery__persist_docs`, Fusion batches all top-level table/seed/snapshot column tag updates into a single `ALTER TABLE` statement (so incremental tables update tags in place without `--full-refresh`):
 
 ```sql
 alter table `<project>`.`<dataset>`.`dim_customers`
@@ -38,14 +45,14 @@ alter column `lifetime_spend_usd` set options (data_governance_tags=[("<parent>/
 
 | Capability / Rule | How This Example Demonstrates It |
 |---|---|
-| **First-class typed YAML (`Option<IndexMap<String, String>>`)** | Top-level `data_governance_tags:` on columns across seeds, models, and YAML snapshots (Fusion also accepts `config: {data_governance_tags: ...}`, with top-level taking precedence) |
+| **First-class typed YAML (`{key, value}` / `[{key, value}]`)** | Top-level `data_governance_tags:` on columns across seeds, models, and YAML snapshots with native Jinja inside both `key:` and `value:` (Fusion also accepts `config: {data_governance_tags: ...}`, with top-level taking precedence) |
 | **Single batched `ALTER TABLE` DDL** | `dim_customers` tags 5 columns across 2 Tag Keys (`dbt_fusion_dgt_class` & `dbt_fusion_dgt_domain`) in one DDL statement |
-| **Top-level PII + described-only `STRUCT`** | BigQuery `ALTER COLUMN` DDL does not accept dotted `STRUCT` leaf paths, so Fusion rejects dotted paths upfront. `fct_customer_profiles` models sensitive fields (`primary_email`, `work_email`, `ssn`, `latest_actor_email`) as top-level columns while storing non-PII attributes in a described-only `STRUCT` (`profile_metadata`) |
-| **Explicit tag clearing (`data_governance_tags: {}`)** | Required in Fusion to remove an existing tag (omitting the property leaves existing tags untouched). `fct_customer_profiles.public_display_note` emits `alter column \`public_display_note\` set options (data_governance_tags=[])` |
-| **Ordered rollback to legacy `policy_tags`** | Declaring `data_governance_tags: {}` alongside `policy_tags: [...]` triggers Fusion's 3-step sequence: **(1) pre-clear `data_governance_tags=[]` → (2) `adapter.update_columns` attaches `policy_tags` → (3) post-set DDL for remaining DGT columns** (verified in `scripts/preview_fusion_ddl.py`) |
+| **Enforced-contract nested `STRUCT` tags (`CREATE TABLE` DDL)** | `dim_customers_contracted` uses `contract: {enforced: true}` to attach tags directly inside `CREATE TABLE` DDL on both top-level columns (`email`, `loyalty_tier`) and nested `STRUCT` leaf `identity.ssn` |
+| **Incremental top-level PII + described-only `STRUCT`** | BigQuery `ALTER COLUMN` DDL cannot reach dotted `STRUCT` leaves in place, so `fct_customer_profiles` keeps incremental PII fields (`primary_email`, `work_email`, `ssn`, `latest_actor_email`) top-level while storing non-PII attributes in a described-only `STRUCT` (`profile_metadata`) |
+| **Explicit tag clearing (`data_governance_tags: []`)** | Required in Fusion to clear an existing top-level tag (`{}` is also accepted; omitting the property leaves existing tags untouched). `fct_customer_profiles.public_display_note` emits `alter column \`public_display_note\` set options (data_governance_tags=[])` while preserving descriptions when `description:` is omitted |
+| **Ordered rollback to legacy `policy_tags`** | Declaring `data_governance_tags: []` (or `{}`) alongside `policy_tags: [...]` triggers Fusion's 3-step sequence: **(1) pre-clear `data_governance_tags=[]` → (2) `adapter.update_columns` attaches `policy_tags` → (3) post-set DDL for remaining DGT columns** (verified in `scripts/preview_fusion_ddl.py`) |
 | **Fusion-native YAML Snapshot** | `snapshots/schema.yml` uses modern YAML snapshot syntax (`relation: ref('dim_customers')`) with `persist_docs.columns: true` and `data_governance_tags` |
 | **Fusion-strict `profiles.yml` & `dbt_project.yml`** | `profiles.yml` matches Fusion's `BigqueryDbConfig` (no unsupported `labels:` key in `profiles.yml`); BigQuery `+labels:` live on `models:`, `seeds:`, and `snapshots:` in `dbt_project.yml`; all generic tests nest params under `arguments:` |
-| **Enforced model contracts (`contract: {enforced: true}`)** | `dim_customers_contracted` combines strict BigQuery `INT64`/`STRING` contracts with top-level `data_governance_tags` |
 | **Views safely carry descriptions only** | `stg_customers`, `stg_orders`, and `v_customers_public` carry descriptions only (Fusion fails fast if any view declares non-empty `data_governance_tags`) |
 
 ---
@@ -66,13 +73,13 @@ environment variables, `.env`, `make` variables, or `--vars`:
 | `DGT_DOMAIN_KEY_NAME` (`DOMAIN_KEY`) | `dbt_fusion_dgt_domain` | Isolated domain Tag Key `shortName` |
 | `DBT_FUSION_BIN` | `../../dbt/target/release/dbt` | Path to your compiled local dbt v2 / Fusion binary |
 
-> **Tip for Organization-level Tag Keys:** If your Tag Keys live at the GCP
-> Organization level (`123456789012/data_class`), the key is identical across
-> dev/staging/prod, so you can replace the single-expression Jinja dict
-> (`"{{ { ... } }}"`) with plain static YAML keys:
+> **Tip:** Both `{key, value}` (single tag) and `[{key, value}]` (list form)
+> support native Jinja directly in `key:` and `value:` — or plain static
+> values for Organization-level Tag Keys:
 > ```yaml
 > data_governance_tags:
->   123456789012/data_class: email
+>   key: "123456789012/data_class"
+>   value: email
 > ```
 
 ---
@@ -88,7 +95,7 @@ Requires the Rust toolchain (`rustup` / `cargo` — see `../../dbt/CONTRIBUTING.
 make build-fusion          # builds ../../dbt/target/release/dbt
 # (Or `make build-fusion-debug` for a faster debug build at ../../dbt/target/debug/dbt)
 
-# Verify the local Fusion Rust unit & macro test suites pass
+# Verify all 34 Fusion Rust unit & macro tests pass
 make test-fusion-rust
 ```
 
@@ -98,7 +105,8 @@ This loads the **exact `bigquery__persist_docs` and
 `bigquery__get_alter_column_data_governance_tags_sql` macros** directly from
 `../../dbt/crates/dbt-loader/src/dbt_macro_assets/dbt-bigquery/macros/adapters.sql`
 and verifies all generated `ALTER TABLE` statements, Fusion's 3-step ordered
-rollback sequence, and all 6 Fusion fast-fail validation guards:
+rollback sequence, nested `STRUCT` contract/warning behavior, and 9 fast-fail
+validation guards:
 
 ```bash
 make preview-ddl PROJECT=<your-gcp-project-id> DATASET=<your-bq-dataset>
@@ -142,7 +150,7 @@ make compile PROJECT=<your-gcp-project-id> DATASET=<your-bq-dataset>
 # Run the complete pipeline: seed -> run -> snapshot -> test -> audit
 make all PROJECT=<your-gcp-project-id> DATASET=<your-bq-dataset>
 
-# Assert all 25 expected columns in INFORMATION_SCHEMA.COLUMN_FIELD_PATHS
+# Assert all 25 expected columns (including contracted nested identity.ssn) in INFORMATION_SCHEMA
 make verify-gcp PROJECT=<your-gcp-project-id> DATASET=<your-bq-dataset>
 ```
 
@@ -151,8 +159,9 @@ make verify-gcp PROJECT=<your-gcp-project-id> DATASET=<your-bq-dataset>
 On `fct_customer_profiles` (incremental merge, **without `--full-refresh`**):
 
 1. **Update a tag value:** Change `primary_email`'s value from `email` to `public` in `models/marts/schema.yml` and run `make run`. Fusion emits `alter column \`primary_email\` set options (data_governance_tags=[("<parent>/dbt_fusion_dgt_class", "public")])`.
-2. **Clear a tag explicitly:** Set `data_governance_tags: {}` (like `public_display_note`). Fusion emits `alter column ... set options (data_governance_tags=[])`.
-3. **Roll back a column to legacy `policy_tags`:** Specify both `data_governance_tags: {}` and `policy_tags: ["projects/.../policyTags/..."]` on that column in `schema.yml` and run `make run`. Fusion automatically runs pre-clear DDL first, then attaches `policy_tags` via `update_columns`, then applies any remaining sibling column DGTs.
+2. **Clear a tag explicitly:** Set `data_governance_tags: []` (like `public_display_note`; `{}` is also accepted). Fusion emits `alter column ... set options (data_governance_tags=[])`.
+3. **Roll back a column to legacy `policy_tags`:** Specify both `data_governance_tags: []` (or `{}`) and `policy_tags: ["projects/.../policyTags/..."]` on that column in `schema.yml` and run `make run`. Fusion automatically runs pre-clear DDL first, then attaches `policy_tags` via `update_columns`, then applies any remaining sibling column DGTs.
+4. **Update a nested `STRUCT` tag:** Edit `dim_customers_contracted`'s `identity.ssn` tag in `models/marts/schema.yml` and run `make run` (full table rebuild under `contract: {enforced: true}`; for incremental contracted models, pass `--full-refresh`).
 
 ### Step 6: Clean Teardown (Tag-Hold Safe)
 

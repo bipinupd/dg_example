@@ -25,8 +25,14 @@ class _CompilerError(RuntimeError):
 
 
 class _ExceptionsStub:
+    def __init__(self) -> None:
+        self.warnings: List[str] = []
+
     def raise_compiler_error(self, msg: str) -> None:
         raise _CompilerError(msg)
+
+    def warn(self, msg: str) -> None:
+        self.warnings.append(msg)
 
 
 class _ColumnStub:
@@ -53,12 +59,37 @@ class _RelationStub:
         return f"`{self.database}`.`{self.schema}`.`{self.identifier}`"
 
 
+class _ContractStub:
+    def __init__(self, enforced: bool):
+        self.enforced = enforced
+
+
 class _ConfigStub:
+    def __init__(self, contract_enforced: bool | None = None):
+        self._contract_enforced = contract_enforced
+
     def persist_relation_docs(self) -> bool:
         return False
 
     def persist_column_docs(self) -> bool:
         return True
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key == "contract":
+            if self._contract_enforced is None:
+                return default
+            return _ContractStub(self._contract_enforced)
+        return default
+
+
+def _extract_first_tag_key(raw_tags: Any) -> str:
+    if isinstance(raw_tags, list) and raw_tags and isinstance(raw_tags[0], dict) and "key" in raw_tags[0]:
+        return str(raw_tags[0]["key"])
+    if isinstance(raw_tags, dict) and "key" in raw_tags:
+        return str(raw_tags["key"])
+    raise AssertionError(
+        f"Expected {{'key': ..., 'value': ...}} or [{{'key': ..., 'value': ...}}] in manifest, got: {raw_tags!r}"
+    )
 
 
 def _extract_macro(src: str, macro_name: str) -> str:
@@ -108,8 +139,10 @@ def _simulate_persist_docs_order(
     relation: _RelationStub,
     columns: Dict[str, Any],
     flat_schema_paths: List[str],
-) -> List[str]:
+    contract_enforced: bool | None = None,
+) -> tuple[List[str], List[str]]:
     events: List[str] = []
+    exceptions = _ExceptionsStub()
 
     class _Adapter:
         def quote(self, name: str) -> str:
@@ -137,7 +170,8 @@ def _simulate_persist_docs_order(
     )
     tmpl.render(
         adapter=_Adapter(),
-        config=_ConfigStub(),
+        config=_ConfigStub(contract_enforced=contract_enforced),
+        exceptions=exceptions,
         relation=relation,
         model={"columns": columns, "description": ""},
         dbt_version="2.0.0",
@@ -145,7 +179,7 @@ def _simulate_persist_docs_order(
         validate_doc_columns=_validate_doc_columns,
         alter_column_comment=_alter_column_comment,
     )
-    return events
+    return events, exceptions.warnings
 
 
 def main() -> int:
@@ -177,7 +211,7 @@ def main() -> int:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
     print("==========================================================================")
-    print("1. GENERATED dbt v2 / FUSION DDL FOR PROJECT RESOURCES")
+    print("1. GENERATED dbt v2 / FUSION ALTER TABLE DDL FOR PROJECT RESOURCES")
     print("==========================================================================")
 
     ddl_count = 0
@@ -189,7 +223,11 @@ def main() -> int:
         rel_type = "view" if mat == "view" else "table"
         rel = _RelationStub(rel_type, node["database"], node["schema"], node["alias"])
         cols = node.get("columns", {})
-        rec_cols = ["profile_metadata"] if node["name"] == "fct_customer_profiles" else []
+        rec_cols = (
+            ["profile_metadata"]
+            if node["name"] == "fct_customer_profiles"
+            else (["identity"] if node["name"] == "dim_customers_contracted" else [])
+        )
 
         ddl = _render_ddl_for_node(env, rel, cols, record_columns=rec_cols)
         if ddl:
@@ -211,26 +249,27 @@ def main() -> int:
     )
     sample_db = sample_node["database"]
     sample_schema = sample_node["schema"]
-    sample_key = next(iter(sample_node["columns"]["email"]["data_governance_tags"].keys()))
+    sample_key = _extract_first_tag_key(sample_node["columns"]["email"]["data_governance_tags"])
     rollback_rel = _RelationStub("table", sample_db, sample_schema, "dim_customers")
-    rollback_events = _simulate_persist_docs_order(
+    rollback_events, rollback_warnings = _simulate_persist_docs_order(
         env,
         rollback_rel,
         columns={
             "ssn": {
-                "data_governance_tags": {},
+                "data_governance_tags": [],
                 "policy_tags": [
                     f"projects/{sample_db}/locations/us/taxonomies/123/policyTags/456"
                 ],
             },
             "email": {
-                "data_governance_tags": {sample_key: "email"},
+                "data_governance_tags": [{"key": sample_key, "value": "email"}],
             },
         },
         flat_schema_paths=["ssn", "email"],
     )
     for idx, step in enumerate(rollback_events, 1):
         print(f"\nStep {idx}: {step}")
+    assert not rollback_warnings, f"Unexpected rollback warnings: {rollback_warnings}"
     assert len(rollback_events) == 3
     assert "data_governance_tags=[]" in rollback_events[0]
     assert "adapter.update_columns" in rollback_events[1]
@@ -242,12 +281,15 @@ def main() -> int:
     table_rel = _RelationStub("table", sample_db, sample_schema, "guard_demo")
     view_rel = _RelationStub("view", sample_db, sample_schema, "guard_view")
     guards = [
-        ("VIEW with DGT", view_rel, {"email": {"data_governance_tags": {sample_key: "email"}}}, []),
-        ("STRUCT parent with DGT", table_rel, {"profile_metadata": {"data_governance_tags": {sample_key: "public"}}}, ["profile_metadata"]),
-        ("Dotted nested STRUCT path", table_rel, {"profile_metadata.country_code": {"data_governance_tags": {sample_key: "public"}}}, ["profile_metadata"]),
-        ("Both policy_tags & DGT", table_rel, {"email": {"policy_tags": ["projects/p/locations/us/taxonomies/1/policyTags/2"], "data_governance_tags": {sample_key: "email"}}}, []),
-        ("Hierarchical slash value", table_rel, {"email": {"data_governance_tags": {sample_key: "pii/email"}}}, []),
-        ("Invalid key (no slash)", table_rel, {"email": {"data_governance_tags": {"missing_slash": "email"}}}, []),
+        ("VIEW with DGT", view_rel, {"email": {"data_governance_tags": [{"key": sample_key, "value": "email"}]}}, []),
+        ("STRUCT parent with DGT", table_rel, {"profile_metadata": {"data_governance_tags": [{"key": sample_key, "value": "public"}]}}, ["profile_metadata"]),
+        ("Nested invalid key", table_rel, {"profile_metadata.country_code": {"data_governance_tags": [{"key": "missing_slash", "value": "public"}]}}, ["profile_metadata"]),
+        ("Nested both policy_tags & DGT", table_rel, {"profile_metadata.country_code": {"policy_tags": ["projects/p/locations/us/taxonomies/1/policyTags/2"], "data_governance_tags": [{"key": sample_key, "value": "public"}]}}, ["profile_metadata"]),
+        ("Both policy_tags & DGT", table_rel, {"email": {"policy_tags": ["projects/p/locations/us/taxonomies/1/policyTags/2"], "data_governance_tags": [{"key": sample_key, "value": "email"}]}}, []),
+        ("Hierarchical slash value", table_rel, {"email": {"data_governance_tags": [{"key": sample_key, "value": "pii/email"}]}}, []),
+        ("Invalid key (no slash)", table_rel, {"email": {"data_governance_tags": [{"key": "missing_slash", "value": "email"}]}}, []),
+        ("Duplicate tag keys", table_rel, {"email": {"data_governance_tags": [{"key": sample_key, "value": "email"}, {"key": sample_key, "value": "ssn"}]}}, []),
+        ("Legacy dict-map shape", table_rel, {"email": {"data_governance_tags": {sample_key: "email"}}}, []),
     ]
     for label, rel, cols, recs in guards:
         try:
@@ -256,7 +298,43 @@ def main() -> int:
         except _CompilerError as exc:
             print(f"  [BLOCKED - {label}] {exc}")
 
-    print("\nALL FUSION DDL, ROLLBACK & GUARD CHECKS PASSED!")
+    print("\n==========================================================================")
+    print("4. NESTED STRUCT CONTRACT & WARNING BEHAVIOR")
+    print("==========================================================================")
+    nested_sql = _render_ddl_for_node(
+        env,
+        table_rel,
+        {"identity.ssn": {"data_governance_tags": [{"key": sample_key, "value": "ssn"}]}},
+        record_columns=["identity"],
+    )
+    assert nested_sql == "", f"Expected empty ALTER DDL for nested STRUCT leaf, got: {nested_sql!r}"
+    print("  [OK] Valid nested STRUCT leaf skipped in ALTER COLUMN (applied in CREATE TABLE under contract)")
+
+    _, no_contract_warnings = _simulate_persist_docs_order(
+        env,
+        table_rel,
+        columns={"identity.ssn": {"data_governance_tags": [{"key": sample_key, "value": "ssn"}]}},
+        flat_schema_paths=["identity.ssn"],
+        contract_enforced=False,
+    )
+    assert len(no_contract_warnings) == 1 and "enforced contract" in no_contract_warnings[0], no_contract_warnings
+    print(f"  [WARN - no contract] {no_contract_warnings[0]}")
+
+    _, contract_warnings = _simulate_persist_docs_order(
+        env,
+        table_rel,
+        columns={
+            "identity.ssn": {"data_governance_tags": [{"key": sample_key, "value": "ssn"}]},
+            "identity.old_ssn": {"data_governance_tags": []},
+        },
+        flat_schema_paths=["identity.ssn", "identity.old_ssn"],
+        contract_enforced=True,
+    )
+    assert len(contract_warnings) == 1 and "identity.old_ssn" in contract_warnings[0], contract_warnings
+    print("  [OK - contract enforced] Zero warnings for tagged nested leaf identity.ssn")
+    print(f"  [WARN - nested clear] {contract_warnings[0]}")
+
+    print("\nALL FUSION DDL, ROLLBACK, CONTRACT & GUARD CHECKS PASSED!")
     return 0
 
 

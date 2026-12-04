@@ -460,6 +460,8 @@ def _expected_tags(mode: str, class_key: str, domain_key: str) -> Dict[str, str]
         "fct_customer_profiles.primary_email": f"{class_key}=email",
         "fct_customer_profiles.public_display_note": "",
         "dim_customers_contracted.email": f"{class_key}=email",
+        "dim_customers_contracted.loyalty_tier": f"{class_key}=public",
+        "dim_customers_contracted.identity.ssn": f"{class_key}=ssn",
         "customers_snapshot.email": f"{class_key}=email",
         "customers_snapshot.ssn": f"{class_key}=ssn",
         "customers_snapshot.loyalty_tier": f"{class_key}=public",
@@ -470,7 +472,6 @@ def _expected_tags(mode: str, class_key: str, domain_key: str) -> Dict[str, str]
                 "fct_customer_profiles.profile.work_email": f"{class_key}=email",
                 "fct_customer_profiles.profile.identity.ssn": f"{class_key}=ssn",
                 "fct_customer_profiles.order_events.actor_email": f"{class_key}=email",
-                "dim_customers_contracted.identity.ssn": f"{class_key}=ssn",
             }
         )
     else:
@@ -480,8 +481,6 @@ def _expected_tags(mode: str, class_key: str, domain_key: str) -> Dict[str, str]
                 "fct_customer_profiles.ssn": f"{class_key}=ssn",
                 "fct_customer_profiles.latest_actor_email": f"{class_key}=email",
                 "fct_customer_profiles.profile_metadata": "",
-                "dim_customers_contracted.ssn": f"{class_key}=ssn",
-                "dim_customers_contracted.loyalty_tier": f"{class_key}=public",
                 "customers_snapshot.annual_income_usd": f"{domain_key}=finance",
             }
         )

@@ -21,18 +21,20 @@ dbt_example/
 │   ├── models/marts/                      # Nested STRUCT / ARRAY<STRUCT> leaf tags + nested contract
 │   └── snapshots/                         # SQL `{% snapshot %}` block
 │
-└── fusion_data_governance_tags_example/   # dbt v2 / Fusion (batched `ALTER TABLE ... ALTER COLUMN` DDL)
+└── fusion_data_governance_tags_example/   # dbt v2 / Fusion (`CREATE TABLE` under contracts + batched `ALTER COLUMN` DDL)
     ├── packages.yml                       # local: ../common
-    ├── models/marts/                      # Top-level PII + described-only STRUCT + top-level contract
+    ├── models/marts/                      # Top-level incremental PII + contracted nested STRUCT leaf tags
     ├── snapshots/                         # Fusion YAML-defined snapshot (`relation: ref('dim_customers')`)
-    └── scripts/                           # preview_fusion_ddl.py (offline Fusion DDL & rollback verifier)
+    └── scripts/                           # preview_fusion_ddl.py (offline Fusion DDL, contract & rollback verifier)
 ```
 
 ## Quick Start
 
-Both examples keep `PROJECT` (`GCP_PROJECT_ID`), `DATASET` (`BQ_DATASET`),
-`LOCATION` (`BQ_LOCATION`), and `DGT_PARENT` (`DGT_PARENT_ID`) 100% configurable
-and automatically install `../common` via `dbt deps`.
+Both examples share the declarative `{key, value}` / `[{key, value}]` YAML
+contract (`[]` canonical explicit clear; `{}` also accepted), keep `PROJECT`
+(`GCP_PROJECT_ID`), `DATASET` (`BQ_DATASET`), `LOCATION` (`BQ_LOCATION`), and
+`DGT_PARENT` (`DGT_PARENT_ID`) 100% configurable, and automatically install
+`../common` via `dbt deps`.
 
 - **dbt Core 1.x (`dbt-bigquery` REST `tables.patch`):** see [`data_governance_tags_example/README.md`](./data_governance_tags_example/README.md)
-- **dbt v2 / Fusion (batched `ALTER TABLE` DDL):** see [`fusion_data_governance_tags_example/README.md`](./fusion_data_governance_tags_example/README.md)
+- **dbt v2 / Fusion (`CREATE TABLE` contracts + batched `ALTER TABLE` DDL):** see [`fusion_data_governance_tags_example/README.md`](./fusion_data_governance_tags_example/README.md)
