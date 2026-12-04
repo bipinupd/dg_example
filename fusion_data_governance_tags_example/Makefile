@@ -22,7 +22,7 @@ POLICY_PREFIX := dbt_fusion_dgt
 
 include ../common/make/common.mk
 
-.PHONY: help build-fusion build-fusion-debug test-fusion-rust preview-ddl
+.PHONY: help build-fusion build-fusion-debug test-fusion-rust preview-ddl test-e2e-edge-cases
 
 help:
 	@echo "dbt v2 / Fusion Binary: $(DBT_FUSION_BIN)"
@@ -43,6 +43,7 @@ help:
 	@echo "  make build-fusion-debug   Build local Fusion debug binary (faster compile)"
 	@echo "  make test-fusion-rust     Run all Fusion Rust data_governance_tags test suites"
 	@echo "  make preview-ddl          Render & validate exact Fusion ALTER TABLE DDL, rollback & guards offline"
+	@echo "  make test-e2e-edge-cases  Run live BigQuery E2E tests for all dbt 2.0 DGT edge-case fixes"
 	@echo ""
 	@echo "GCP & dbt v2 / Fusion Execution Targets (from ../common/make/common.mk):"
 	@echo "  make deps                 Install local ../common dbt package"
@@ -60,9 +61,12 @@ build-fusion-debug:
 test-fusion-rust:
 	cd "$(FUSION_REPO)" && cargo test -p dbt-schemas data_governance_tags
 	cd "$(FUSION_REPO)" && cargo test -p dbt-schemas test_dbt_column_serialize_omits_none_and_normalizes_to_list
+	cd "$(FUSION_REPO)" && cargo test -p dbt-state data_governance_tags
 	cd "$(FUSION_REPO)" && cargo test -p dbt-parser data_governance_tags
 	cd "$(FUSION_REPO)" && cargo test -p dbt-adapter --lib render_raw_columns_constraints
 	cd "$(FUSION_REPO)" && cargo test -p dbt-adapter --lib update_columns
+	cd "$(FUSION_REPO)" && cargo test -p dbt-adapter --lib test_format_top_level_columns
+	cd "$(FUSION_REPO)" && cargo test -p dbt-adapter --lib render_struct_projection
 	cd "$(FUSION_REPO)" && cargo test -p dbt-loader --test main data_governance_tags
 
 # Renders exact Fusion ALTER TABLE DDL directly from $(FUSION_REPO)/.../adapters.sql
@@ -77,4 +81,15 @@ preview-ddl:
 	fi
 	$(PYTHON) scripts/preview_fusion_ddl.py \
 		--manifest target/manifest.json \
+		--adapters-sql "$(FUSION_REPO)/crates/dbt-loader/src/dbt_macro_assets/dbt-bigquery/macros/adapters.sql"
+
+test-e2e-edge-cases: ensure-deps
+	$(PYTHON) scripts/test_fusion_edge_cases_e2e.py \
+		--dbt-bin "$(DBT_FUSION_BIN)" \
+		--project "$(PROJECT)" \
+		--dataset "$(DATASET)" \
+		--location "$(LOCATION)" \
+		$(if $(DGT_PARENT),--tag-parent "$(DGT_PARENT)",) \
+		--class-key "$(CLASS_KEY)" \
+		--domain-key "$(DOMAIN_KEY)" \
 		--adapters-sql "$(FUSION_REPO)/crates/dbt-loader/src/dbt_macro_assets/dbt-bigquery/macros/adapters.sql"

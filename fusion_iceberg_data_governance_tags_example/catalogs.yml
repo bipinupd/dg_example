@@ -1,0 +1,22 @@
+# BigLake Managed Apache Iceberg catalog integration for dbt v2 / Fusion on BigQuery.
+#
+# Required environment variables (passed automatically by `Makefile`):
+#   ICEBERG_EXTERNAL_VOLUME    GCS bucket URI (e.g. gs://my-lakehouse-warehouse)
+#   ICEBERG_CONNECTION_ID      BigQuery Cloud Resource Connection ID
+#                              (e.g. my-project.us-east4.lakehouse_obj_conn)
+#                              whose SA holds `roles/storage.objectAdmin` on the bucket.
+#   ICEBERG_BASE_LOCATION_ROOT Optional GCS prefix (default: dbt_fusion_dgt_iceberg).
+#
+# Note: If you configure a BigQuery default connection in your project/region,
+# you may omit `connection_id` under `config.bigquery`.
+
+catalogs:
+  - name: biglake_iceberg
+    type: biglake_metastore
+    table_format: iceberg
+    config:
+      bigquery:
+        external_volume: "{{ env_var('ICEBERG_EXTERNAL_VOLUME', 'gs://your-iceberg-bucket') }}"
+        file_format: parquet
+        base_location_root: "{{ env_var('ICEBERG_BASE_LOCATION_ROOT', 'dbt_fusion_dgt_iceberg') }}"
+        connection_id: "{{ env_var('ICEBERG_CONNECTION_ID', 'your-gcp-project-id.us-east4.your_connection') }}"

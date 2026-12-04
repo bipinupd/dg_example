@@ -1,0 +1,26 @@
+# dbt v2 / Fusion BigQuery profile for BigLake Managed Apache Iceberg + Data Governance Tags.
+# Note: Your BigQuery dataset location (`BQ_LOCATION`) must match both the GCS bucket
+# (`ICEBERG_EXTERNAL_VOLUME`) and the BigQuery Cloud Resource Connection (`ICEBERG_CONNECTION_ID`).
+
+dbt_fusion_dgt_iceberg_example:
+  target: "{{ env_var('DBT_TARGET', '') or 'dev' }}"
+  outputs:
+    dev:
+      type: bigquery
+      method: oauth
+      project: "{{ env_var('GCP_PROJECT_ID', '') or 'your-gcp-project-id' }}"
+      dataset: "{{ env_var('BQ_DATASET', '') or 'dbt_fusion_dgt_iceberg_example' }}"
+      location: "{{ env_var('BQ_LOCATION', '') or 'us-east4' }}"
+      threads: 4
+      job_execution_timeout_seconds: 300
+      priority: interactive
+
+    prod:
+      type: bigquery
+      method: oauth
+      project: "{{ env_var('GCP_PROJECT_ID', '') or 'your-gcp-project-id' }}"
+      dataset: "{{ env_var('BQ_DATASET', '') or 'dbt_fusion_dgt_iceberg_example_prod' }}"
+      location: "{{ env_var('BQ_LOCATION', '') or 'us-east4' }}"
+      threads: 8
+      job_execution_timeout_seconds: 600
+      priority: interactive

@@ -65,14 +65,19 @@ class _ContractStub:
 
 
 class _ConfigStub:
-    def __init__(self, contract_enforced: bool | None = None):
+    def __init__(
+        self,
+        contract_enforced: bool | None = None,
+        persist_columns: bool = True,
+    ):
         self._contract_enforced = contract_enforced
+        self._persist_columns = persist_columns
 
     def persist_relation_docs(self) -> bool:
         return False
 
     def persist_column_docs(self) -> bool:
-        return True
+        return self._persist_columns
 
     def get(self, key: str, default: Any = None) -> Any:
         if key == "contract":
@@ -93,7 +98,7 @@ def _extract_first_tag_key(raw_tags: Any) -> str:
 
 
 def _extract_macro(src: str, macro_name: str) -> str:
-    marker = f"{{% macro {macro_name}"
+    marker = f"{{% macro {macro_name}("
     start = src.index(marker)
     end_idx = src.index("endmacro %}", start) + len("endmacro %}")
     return src[start:end_idx]
@@ -101,14 +106,20 @@ def _extract_macro(src: str, macro_name: str) -> str:
 
 def _build_env(adapters_sql_path: Path) -> jinja2.Environment:
     raw_sql = adapters_sql_path.read_text(encoding="utf-8")
+    m_validate_non_table = _extract_macro(
+        raw_sql, "bigquery__validate_no_data_governance_tags_on_non_table"
+    )
     m_persist = _extract_macro(raw_sql, "bigquery__persist_docs")
+    m_persist_impl = _extract_macro(raw_sql, "bigquery__persist_docs_impl")
     m_get_sql = _extract_macro(raw_sql, "bigquery__get_alter_column_data_governance_tags_sql")
     m_alter_comment = _extract_macro(raw_sql, "bigquery__alter_column_comment")
 
     env = jinja2.Environment(extensions=["jinja2.ext.do"])
     env.globals["return"] = lambda val="": val
     env.globals["exceptions"] = _ExceptionsStub()
-    env.globals["_macros_src"] = "\n".join([m_alter_comment, m_get_sql, m_persist])
+    env.globals["_macros_src"] = "\n".join(
+        [m_validate_non_table, m_alter_comment, m_get_sql, m_persist_impl, m_persist]
+    )
     return env
 
 
@@ -140,6 +151,10 @@ def _simulate_persist_docs_order(
     columns: Dict[str, Any],
     flat_schema_paths: List[str],
     contract_enforced: bool | None = None,
+    *,
+    table_rebuilt: bool = True,
+    persist_columns: bool = True,
+    language: str = "sql",
 ) -> tuple[List[str], List[str]]:
     events: List[str] = []
     exceptions = _ExceptionsStub()
@@ -164,16 +179,20 @@ def _simulate_persist_docs_order(
     def _alter_column_comment(rel: Any, cols: Dict[str, Any]) -> None:
         events.append("ADBC adapter.update_columns(descriptions + legacy policy_tags)")
 
-    tmpl = env.from_string(
-        env.globals["_macros_src"]
-        + "\n{% do bigquery__persist_docs(relation, model, false, true) %}"
+    call_expr = (
+        "{% do bigquery__persist_docs(relation, model, false, true) %}"
+        if table_rebuilt
+        else "{% do bigquery__persist_docs_impl(relation, model, false, true, false) %}"
     )
+    tmpl = env.from_string(env.globals["_macros_src"] + "\n" + call_expr)
     tmpl.render(
         adapter=_Adapter(),
-        config=_ConfigStub(contract_enforced=contract_enforced),
+        config=_ConfigStub(
+            contract_enforced=contract_enforced, persist_columns=persist_columns
+        ),
         exceptions=exceptions,
         relation=relation,
-        model={"columns": columns, "description": ""},
+        model={"columns": columns, "description": "", "language": language},
         dbt_version="2.0.0",
         run_query=_run_query,
         validate_doc_columns=_validate_doc_columns,
@@ -214,6 +233,20 @@ def main() -> int:
     print("1. GENERATED dbt v2 / FUSION ALTER TABLE DDL FOR PROJECT RESOURCES")
     print("==========================================================================")
 
+    rec_map = {
+        "fct_customer_profiles": ["profile_metadata"],
+        "dim_customers_contracted": ["identity"],
+        "fct_customer_nested_contracted": [
+            "profile",
+            "profile.contact",
+            "profile.items",
+            "profile.items.buyer",
+            "order_events",
+            "order_events.actor",
+        ],
+        "fct_customer_nested_incremental": ["identity"],
+    }
+
     ddl_count = 0
     for _uid, node in sorted(manifest["nodes"].items()):
         rtype = node["resource_type"]
@@ -223,11 +256,7 @@ def main() -> int:
         rel_type = "view" if mat == "view" else "table"
         rel = _RelationStub(rel_type, node["database"], node["schema"], node["alias"])
         cols = node.get("columns", {})
-        rec_cols = (
-            ["profile_metadata"]
-            if node["name"] == "fct_customer_profiles"
-            else (["identity"] if node["name"] == "dim_customers_contracted" else [])
-        )
+        rec_cols = rec_map.get(node["name"], [])
 
         ddl = _render_ddl_for_node(env, rel, cols, record_columns=rec_cols)
         if ddl:
@@ -235,9 +264,9 @@ def main() -> int:
             print(f"\n-- [{rtype}:{mat}] {node['name']} --")
             print(ddl + ";")
         else:
-            print(f"\n-- [{rtype}:{mat}] {node['name']} -- (no DGT DDL emitted; descriptions only)")
+            print(f"\n-- [{rtype}:{mat}] {node['name']} -- (no top-level ALTER DGT DDL emitted)")
 
-    assert ddl_count == 6, f"Expected DDL for 6 table/seed/snapshot resources, got {ddl_count}"
+    assert ddl_count == 8, f"Expected ALTER DDL for 8 table/seed/snapshot resources, got {ddl_count}"
 
     print("\n==========================================================================")
     print("2. SIMULATED FUSION ORDERED ROLLBACK (DGT -> LEGACY policy_tags)")
@@ -280,8 +309,12 @@ def main() -> int:
     print("==========================================================================")
     table_rel = _RelationStub("table", sample_db, sample_schema, "guard_demo")
     view_rel = _RelationStub("view", sample_db, sample_schema, "guard_view")
+    mv_rel = _RelationStub("materialized_view", sample_db, sample_schema, "guard_mv")
+    ext_rel = _RelationStub("external", sample_db, sample_schema, "guard_ext")
     guards = [
         ("VIEW with DGT", view_rel, {"email": {"data_governance_tags": [{"key": sample_key, "value": "email"}]}}, []),
+        ("MATERIALIZED VIEW with DGT", mv_rel, {"email": {"data_governance_tags": [{"key": sample_key, "value": "email"}]}}, []),
+        ("EXTERNAL TABLE with DGT", ext_rel, {"email": {"data_governance_tags": [{"key": sample_key, "value": "email"}]}}, []),
         ("STRUCT parent with DGT", table_rel, {"profile_metadata": {"data_governance_tags": [{"key": sample_key, "value": "public"}]}}, ["profile_metadata"]),
         ("Nested invalid key", table_rel, {"profile_metadata.country_code": {"data_governance_tags": [{"key": "missing_slash", "value": "public"}]}}, ["profile_metadata"]),
         ("Nested both policy_tags & DGT", table_rel, {"profile_metadata.country_code": {"policy_tags": ["projects/p/locations/us/taxonomies/1/policyTags/2"], "data_governance_tags": [{"key": sample_key, "value": "public"}]}}, ["profile_metadata"]),
@@ -298,8 +331,21 @@ def main() -> int:
         except _CompilerError as exc:
             print(f"  [BLOCKED - {label}] {exc}")
 
+    for label, rel in [("VIEW", view_rel), ("MATERIALIZED VIEW", mv_rel), ("EXTERNAL", ext_rel)]:
+        try:
+            _simulate_persist_docs_order(
+                env,
+                rel,
+                columns={"email": {"data_governance_tags": [{"key": sample_key, "value": "email"}]}},
+                flat_schema_paths=["email"],
+                persist_columns=False,
+            )
+            raise AssertionError(f"Expected guard failure without persist_docs.columns for: {label}")
+        except _CompilerError as exc:
+            print(f"  [BLOCKED without persist_docs - {label}] {exc}")
+
     print("\n==========================================================================")
-    print("4. NESTED STRUCT CONTRACT & WARNING BEHAVIOR")
+    print("4. NESTED STRUCT, INCREMENTAL, PYTHON & DGT-ONLY BEHAVIOR")
     print("==========================================================================")
     nested_sql = _render_ddl_for_node(
         env,
@@ -320,7 +366,7 @@ def main() -> int:
     assert len(no_contract_warnings) == 1 and "enforced contract" in no_contract_warnings[0], no_contract_warnings
     print(f"  [WARN - no contract] {no_contract_warnings[0]}")
 
-    _, contract_warnings = _simulate_persist_docs_order(
+    _, rebuild_warnings = _simulate_persist_docs_order(
         env,
         table_rel,
         columns={
@@ -329,10 +375,52 @@ def main() -> int:
         },
         flat_schema_paths=["identity.ssn", "identity.old_ssn"],
         contract_enforced=True,
+        table_rebuilt=True,
     )
-    assert len(contract_warnings) == 1 and "identity.old_ssn" in contract_warnings[0], contract_warnings
-    print("  [OK - contract enforced] Zero warnings for tagged nested leaf identity.ssn")
-    print(f"  [WARN - nested clear] {contract_warnings[0]}")
+    assert len(rebuild_warnings) == 0, rebuild_warnings
+    print("  [OK - contracted table rebuild] Zero warnings for nested set AND nested clear")
+
+    _, inc_warnings = _simulate_persist_docs_order(
+        env,
+        table_rel,
+        columns={
+            "identity.ssn": {"data_governance_tags": [{"key": sample_key, "value": "ssn"}]},
+            "identity.old_ssn": {"data_governance_tags": []},
+        },
+        flat_schema_paths=["identity.ssn", "identity.old_ssn"],
+        contract_enforced=True,
+        table_rebuilt=False,
+    )
+    assert len(inc_warnings) == 2, inc_warnings
+    assert any("incremental run" in w for w in inc_warnings), inc_warnings
+    assert any("clearing `data_governance_tags`" in w for w in inc_warnings), inc_warnings
+    print(f"  [WARN - incremental nested] {inc_warnings}")
+
+    _, py_warnings = _simulate_persist_docs_order(
+        env,
+        table_rel,
+        columns={"identity.ssn": {"data_governance_tags": [{"key": sample_key, "value": "ssn"}]}},
+        flat_schema_paths=["identity.ssn"],
+        contract_enforced=True,
+        table_rebuilt=True,
+        language="python",
+    )
+    assert len(py_warnings) == 1 and "Python models" in py_warnings[0], py_warnings
+    print(f"  [WARN - python model] {py_warnings[0]}")
+
+    dgt_only_events, _ = _simulate_persist_docs_order(
+        env,
+        table_rel,
+        columns={
+            "email": {
+                "description": "",
+                "data_governance_tags": [{"key": sample_key, "value": "email"}],
+            }
+        },
+        flat_schema_paths=["email"],
+    )
+    assert len(dgt_only_events) == 1 and "SQL run_query" in dgt_only_events[0], dgt_only_events
+    print("  [OK - DGT-only column] Skipped ADBC update_columns (external description preserved)")
 
     print("\nALL FUSION DDL, ROLLBACK, CONTRACT & GUARD CHECKS PASSED!")
     return 0

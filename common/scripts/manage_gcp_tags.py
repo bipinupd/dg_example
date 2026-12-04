@@ -47,7 +47,12 @@ _CACHED_TOKEN: Optional[Tuple[str, Optional[str]]] = None
 
 
 def _labels_for_mode(mode: str) -> Dict[str, str]:
-    example = "dbt_fusion_dgt" if mode == "fusion" else "dbt_data_governance_tags"
+    if mode == "fusion_iceberg":
+        example = "dbt_fusion_dgt_iceberg"
+    elif mode == "fusion":
+        example = "dbt_fusion_dgt"
+    else:
+        example = "dbt_data_governance_tags"
     return {"datacloud": "antigravity", "example": example}
 
 
@@ -443,7 +448,45 @@ def _list_v2_policies_for_key(
 
 
 def _expected_tags(mode: str, class_key: str, domain_key: str) -> Dict[str, str]:
-    """Return expected INFORMATION_SCHEMA tag assertions for `core` or `fusion`."""
+    """Return expected INFORMATION_SCHEMA tag assertions for `core`, `fusion`, or `fusion_iceberg`."""
+    if mode == "fusion_iceberg":
+        return {
+            "raw_customers.email": f"{class_key}=email",
+            "raw_customers.work_email": f"{class_key}=email",
+            "raw_customers.ssn": f"{class_key}=ssn",
+            "raw_customers.loyalty_tier": f"{class_key}=public",
+            "raw_customers.annual_income_usd": f"{domain_key}=finance",
+            "raw_orders.amount_usd": f"{domain_key}=finance",
+            "raw_orders.actor_email": f"{class_key}=email",
+            "dim_customers.email": f"{class_key}=email",
+            "dim_customers.ssn": f"{class_key}=ssn",
+            "dim_customers.loyalty_tier": f"{class_key}=public",
+            "dim_customers.annual_income_usd": f"{domain_key}=finance",
+            "dim_customers.lifetime_spend_usd": f"{domain_key}=finance",
+            "dim_customers_iceberg.email": f"{class_key}=email",
+            "dim_customers_iceberg.ssn": f"{class_key}=ssn",
+            "dim_customers_iceberg.loyalty_tier": f"{class_key}=public",
+            "dim_customers_iceberg.annual_income_usd": f"{domain_key}=finance",
+            "dim_customers_iceberg.lifetime_spend_usd": f"{domain_key}=finance",
+            "dim_customers_iceberg.public_display_note": "",
+            "dim_customers_iceberg.profile_metadata": "",
+            "fct_customer_iceberg_contracted.email": f"{class_key}=email",
+            "fct_customer_iceberg_contracted.loyalty_tier": f"{class_key}=public",
+            "fct_customer_iceberg_contracted.Profile.contact.email": f"{class_key}=email",
+            "fct_customer_iceberg_contracted.Profile.contact.ssn": f"{class_key}=ssn",
+            "fct_customer_iceberg_contracted.Profile.contact.country_code": "",
+            "fct_customer_iceberg_contracted.Profile.contact.legacy_note": "",
+            "fct_customer_iceberg_contracted.Profile.items.buyer.email": f"{class_key}=email",
+            "fct_customer_iceberg_contracted.order_events.actor.email": f"{class_key}=email",
+            "fct_customer_iceberg_contracted.order_events.amount_usd": f"{domain_key}=finance",
+            "fct_customer_iceberg_contracted.dgt_only_email": f"{class_key}=email",
+            "fct_customer_iceberg_incremental.primary_email": f"{class_key}=email",
+            "fct_customer_iceberg_incremental.ssn": f"{class_key}=ssn",
+            "fct_customer_iceberg_incremental.latest_actor_email": f"{class_key}=email",
+            "fct_customer_iceberg_incremental.public_display_note": "",
+            "fct_customer_iceberg_incremental.dgt_only_email": f"{class_key}=email",
+        }
+
     expected: Dict[str, str] = {
         "raw_customers.email": f"{class_key}=email",
         "raw_customers.work_email": f"{class_key}=email",
@@ -482,6 +525,17 @@ def _expected_tags(mode: str, class_key: str, domain_key: str) -> Dict[str, str]
                 "fct_customer_profiles.latest_actor_email": f"{class_key}=email",
                 "fct_customer_profiles.profile_metadata": "",
                 "customers_snapshot.annual_income_usd": f"{domain_key}=finance",
+                "fct_customer_nested_contracted.Profile.contact.email": f"{class_key}=email",
+                "fct_customer_nested_contracted.Profile.contact.ssn": f"{class_key}=ssn",
+                "fct_customer_nested_contracted.Profile.contact.country_code": "",
+                "fct_customer_nested_contracted.Profile.contact.legacy_note": "",
+                "fct_customer_nested_contracted.Profile.items.buyer.email": f"{class_key}=email",
+                "fct_customer_nested_contracted.order_events.actor.email": f"{class_key}=email",
+                "fct_customer_nested_contracted.order_events.amount_usd": f"{domain_key}=finance",
+                "fct_customer_nested_contracted.dgt_only_email": f"{class_key}=email",
+                "fct_customer_nested_incremental.identity.ssn": f"{class_key}=ssn",
+                "fct_customer_nested_incremental.identity.old_email": "",
+                "fct_dgt_only_preserve_desc.email": f"{class_key}=email",
             }
         )
     return expected
@@ -737,9 +791,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=("core", "fusion"),
+        choices=("core", "fusion", "fusion_iceberg"),
         default="core",
-        help="Target example flavor controlling verification assertions & labels (core or fusion).",
+        help="Target example flavor controlling verification assertions & labels (core, fusion, or fusion_iceberg).",
     )
     parser.add_argument(
         "--project",

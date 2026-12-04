@@ -1,0 +1,59 @@
+name: 'dbt_fusion_dgt_iceberg_example'
+version: '1.0.0'
+config-version: 2
+
+profile: 'dbt_fusion_dgt_iceberg_example'
+
+model-paths: ['models']
+
+clean-targets:
+  - 'target'
+  - 'dbt_packages'
+
+# ---------------------------------------------------------------------------
+# Configurable Data Governance Tag variables
+# ---------------------------------------------------------------------------
+# Shared seeds (`raw_customers`, `raw_orders`), staging models (`stg_customers`,
+# `stg_orders`), native reference models (`dim_customers`, `v_customers_public`),
+# tests, and the `audit_data_governance_tags` macro come from `../common`.
+vars:
+  dgt_parent_id: ''
+  dgt_class_key_name: ''
+  dgt_domain_key_name: ''
+  dgt_class_key_default: 'dbt_fusion_dgt_class'
+  dgt_domain_key_default: 'dbt_fusion_dgt_domain'
+  dgt_email_tag_value: 'email'
+  dgt_ssn_tag_value: 'ssn'
+  dgt_public_tag_value: 'public'
+  dgt_finance_tag_value: 'finance'
+
+# ---------------------------------------------------------------------------
+# Resource configurations (dbt v2 / Fusion: native staging + BigLake Iceberg marts)
+# ---------------------------------------------------------------------------
+models:
+  dbt_dgt_common:
+    +persist_docs:
+      relation: true
+      columns: true
+    +labels:
+      datacloud: antigravity
+      example: dbt_fusion_dgt_iceberg
+  dbt_fusion_dgt_iceberg_example:
+    +persist_docs:
+      relation: true
+      columns: true
+    +labels:
+      datacloud: antigravity
+      example: dbt_fusion_dgt_iceberg
+    marts:
+      +materialized: table
+      +catalog_name: biglake_iceberg
+
+seeds:
+  dbt_dgt_common:
+    +persist_docs:
+      relation: true
+      columns: true
+    +labels:
+      datacloud: antigravity
+      example: dbt_fusion_dgt_iceberg
