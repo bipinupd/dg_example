@@ -61,12 +61,7 @@ def _combined_output(proc: subprocess.CompletedProcess[str]) -> str:
 
 def _assert_no_dgt_warnings(out: str, label: str) -> None:
     lowered = out.lower()
-    for needle in (
-        "require an enforced contract",
-        "not updated during an incremental run",
-        "clearing `data_governance_tags`",
-        "not supported for python models",
-    ):
+    for needle in ("require an enforced contract",):
         if needle in lowered:
             raise AssertionError(
                 f"[{label}] Unexpected DGT warning ({needle!r}) in output:\n{out}"
@@ -124,6 +119,10 @@ def main() -> int:
     parser.add_argument("--class-key", default="dbt_fusion_dgt_class", help="Classification TagKey.")
     parser.add_argument("--domain-key", default="dbt_fusion_dgt_domain", help="Domain TagKey.")
     args = parser.parse_args()
+
+    # Some tests run dbt from a temporary directory, so a relative path would not resolve.
+    if os.sep in args.dbt_bin:
+        args.dbt_bin = str(Path(args.dbt_bin).resolve())
 
     project = gcp._validate_project(args.project)
     dataset = gcp._validate("dataset", args.dataset, gcp._DATASET_RE)

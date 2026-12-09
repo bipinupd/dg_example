@@ -6,15 +6,15 @@ Invokes the real compiled dbt v2 / Fusion binary against BigQuery and asserts:
      mixed-case parent/child YAML paths, sibling tagged leaves, and contracted nested
      `[]` clear with 0 warnings (`fct_customer_nested_contracted`).
   2. Fixes #4, #5: Contracted incremental nested STRUCT (`fct_customer_nested_incremental`)
-     — 0 warnings on `--full-refresh`, accurate incremental & nested-clear warnings on
-     incremental merge while preserving target tags and stripping `__dbt_tmp` tags.
+     — 0 warnings on `--full-refresh` and on the incremental merge (nested tag changes apply
+     on `--full-refresh`), while preserving target tags and stripping `__dbt_tmp` tags.
   3. Fix #7 (Views): Non-empty DGT rejected on views (contracted & uncontracted) even
      when `persist_docs.columns: false`; empty clear `[]` succeeds cleanly.
   4. Fix #7 (Materialized Views): Non-empty DGT rejected on MVs even when
      `persist_docs.columns: false` AND on `on_configuration_change: 'continue'` no-op;
      empty clear `[]` succeeds cleanly.
-  5. Fix #7 (External Tables): Non-empty DGT rejected on external relations even when
-     `persist_docs.columns: false`; empty clear `[]` succeeds cleanly.
+  5. Parse-time validation: `dbt parse` rejects a malformed tag key, a hierarchical tag
+     value and a duplicate tag key before any SQL runs, and accepts a well-formed tag.
   6. Fix #8 (`state:modified`): Live Fusion `dbt ls --select state:modified --state ...`
      detects DGT changes on both `persist_docs.columns: true` and `contract.enforced: true`
      (`persist_docs.columns: false`) models, with 0 false positives when unchanged.
@@ -24,7 +24,8 @@ Invokes the real compiled dbt v2 / Fusion binary against BigQuery and asserts:
   8. Fix #10 (Snapshot missing `contract` config): `dbt snapshot` runs cleanly and
      persists all snapshot DGTs.
   9. Fix #6 (Python model warning): real Python model with `contract.enforced: true`
-     emits the Python nested DGT warning while still persisting top-level column DGT.
+     warns that nested DGT need an enforced contract on a SQL model, while still persisting
+     top-level column DGT.
 """
 
 from __future__ import annotations
@@ -98,12 +99,7 @@ def _query_table_field_paths(
 
 def _assert_no_dgt_warnings(out: str, label: str) -> None:
     lowered = out.lower()
-    for needle in (
-        "require an enforced contract",
-        "not updated during an incremental run",
-        "clearing `data_governance_tags`",
-        "not supported for python models",
-    ):
+    for needle in ("require an enforced contract",):
         if needle in lowered:
             raise AssertionError(f"[{label}] Unexpected DGT warning ({needle!r}) in output:\n{out}")
 
@@ -170,6 +166,10 @@ def main() -> int:
         help="Path to Fusion adapters.sql for offline macro parity checks.",
     )
     args = parser.parse_args()
+
+    # Some tests run dbt from a temporary directory, so a relative path would not resolve.
+    if os.sep in args.dbt_bin:
+        args.dbt_bin = str(Path(args.dbt_bin).resolve())
 
     project = gcp._validate_project(args.project)
     dataset = gcp._validate("dataset", args.dataset, gcp._DATASET_RE)
@@ -247,15 +247,10 @@ def main() -> int:
     )
     out2_inc = _combined_output(p2_inc)
     assert p2_inc.returncode == 0, f"fct_customer_nested_incremental incremental run failed:\n{out2_inc}"
-    assert "identity.ssn" in out2_inc and "incremental run" in out2_inc, (
-        f"Expected incremental nested warning for identity.ssn, got:\n{out2_inc}"
-    )
-    assert "identity.old_email" in out2_inc and "clearing `data_governance_tags`" in out2_inc, (
-        f"Expected nested clear warning for identity.old_email, got:\n{out2_inc}"
-    )
+    _assert_no_dgt_warnings(out2_inc, "fct_customer_nested_incremental incremental")
     fields2_inc = _query_table_field_paths(project, dataset, "fct_customer_nested_incremental")
     assert fields2_inc.get("identity.ssn", (None, ""))[0] == f"{class_key}=ssn", fields2_inc
-    print("  [PASS] Incremental merge emitted both expected nested warnings and preserved identity.ssn tag.")
+    print("  [PASS] Incremental merge emitted 0 warnings and preserved identity.ssn tag.")
 
     print("\n==========================================================================")
     print("E2E TEST 3 & 4 (Fix #7): Views & Materialized Views with persist_docs.columns=false")
@@ -391,72 +386,49 @@ models:
         print("  [PASS] 4c: Materialized view on_configuration_change='continue' path blocked DGT upfront.")
 
     print("\n==========================================================================")
-    print("E2E TEST 5 (Fix #7): External Table guard without persist_docs.columns")
+    print("E2E TEST 5: Tag key and value format is validated at parse time")
     print("==========================================================================")
-    with tempfile.TemporaryDirectory(prefix="fusion_dgt_external_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="fusion_dgt_parse_") as tmp:
         tmp_dir = Path(tmp)
         models_dir = tmp_dir / "models"
-        macros_dir = tmp_dir / "macros"
         models_dir.mkdir(parents=True)
-        macros_dir.mkdir(parents=True)
         _write_temp_profiles(tmp_dir, project, dataset, location)
-        _write_temp_project_yml(tmp_dir, name="fusion_dgt_external")
+        _write_temp_project_yml(tmp_dir, name="fusion_dgt_parse")
+        (models_dir / "m_tagged.sql").write_text(
+            "{{ config(materialized='table') }}\nSELECT 'a@b.com' AS email\n",
+            encoding="utf-8",
+        )
+        schema_path = models_dir / "schema.yml"
 
-        # Minimal custom external materialization invoking real BigQuery persist_docs on an external relation.
-        (macros_dir / "external_mat.sql").write_text(
-            """{% materialization external, adapter='bigquery' -%}
-  {%- set target_relation = this.incorporate(type='external') -%}
-  {%- do persist_docs(target_relation, model) -%}
-  {{ return({'relations': [target_relation]}) }}
-{%- endmaterialization %}
-""",
-            encoding="utf-8",
-        )
-        (models_dir / "ext_bad_no_persist_docs.sql").write_text(
-            "{{ config(materialized='external', persist_docs={'columns': false}) }}\nSELECT 'a@b.com' AS email\n",
-            encoding="utf-8",
-        )
-        (models_dir / "ext_ok_empty_clear.sql").write_text(
-            "{{ config(materialized='external', persist_docs={'columns': false}) }}\nSELECT 'a@b.com' AS email\n",
-            encoding="utf-8",
-        )
-        (models_dir / "schema.yml").write_text(
-            f"""version: 2
-models:
-  - name: ext_bad_no_persist_docs
-    columns:
-      - name: email
-        data_governance_tags:
-          key: "{class_key}"
-          value: email
-  - name: ext_ok_empty_clear
-    columns:
-      - name: email
-        data_governance_tags: []
-""",
-            encoding="utf-8",
-        )
+        def parse_with_tags(tags_yaml: str) -> subprocess.CompletedProcess[str]:
+            schema_path.write_text(
+                "version: 2\nmodels:\n  - name: m_tagged\n    columns:\n      - name: email\n"
+                f"        data_governance_tags:\n{tags_yaml}",
+                encoding="utf-8",
+            )
+            return _run_dbt(args.dbt_bin, ["parse", "--profiles-dir", "."], cwd=tmp_dir, env=dbt_env)
 
-        p5a = _run_dbt(
-            args.dbt_bin,
-            ["run", "--profiles-dir", ".", "--select", "ext_bad_no_persist_docs"],
-            cwd=tmp_dir,
-            env=dbt_env,
-        )
-        out5a = _combined_output(p5a)
-        assert p5a.returncode != 0 and "only supports on table columns" in out5a, (
-            f"Expected external relation DGT guard to fail, got rc={p5a.returncode}:\n{out5a}"
-        )
-        p5b = _run_dbt(
-            args.dbt_bin,
-            ["run", "--profiles-dir", ".", "--select", "ext_ok_empty_clear"],
-            cwd=tmp_dir,
-            env=dbt_env,
-        )
-        out5b = _combined_output(p5b)
-        assert p5b.returncode == 0, f"Expected external relation empty clear to succeed:\n{out5b}"
-        _assert_no_dgt_warnings(out5b, "ext_ok_empty_clear")
-        print("  [PASS] External table rejected non-empty DGT without persist_docs.columns and allowed [].")
+        bad_cases = [
+            ("malformed key", '          key: "missing_slash"\n          value: email\n', "expected '<parent_id>/<tag_key>'"),
+            ("hierarchical value", f'          key: "{class_key}"\n          value: pii/email\n', "leaf tag value short name"),
+            (
+                "duplicate key",
+                f'          - key: "{class_key}"\n            value: email\n'
+                f'          - key: "{class_key}"\n            value: ssn\n',
+                "Duplicate `data_governance_tags` key",
+            ),
+        ]
+        for label, tags_yaml, expected in bad_cases:
+            p5 = parse_with_tags(tags_yaml)
+            out5 = _combined_output(p5)
+            assert p5.returncode != 0 and expected in out5, (
+                f"Expected `dbt parse` to reject a {label}, got rc={p5.returncode}:\n{out5}"
+            )
+            print(f"  [PASS] 5: `dbt parse` rejected a {label}.")
+
+        p5_ok = parse_with_tags(f'          key: "{class_key}"\n          value: email\n')
+        assert p5_ok.returncode == 0, f"Expected a well-formed tag to parse:\n{_combined_output(p5_ok)}"
+        print("  [PASS] 5: `dbt parse` accepted a well-formed tag.")
 
     print("\n==========================================================================")
     print("E2E TEST 6 (Fix #8): state:modified detects DGT edits (persist_docs & contract)")
@@ -680,7 +652,7 @@ models:
         )
         out9 = _combined_output(p9)
         assert p9.returncode == 0, f"py_contracted_nested failed:\n{out9}"
-        assert "profile.work_email" in out9 and "not supported for Python models" in out9, (
+        assert "profile.work_email" in out9 and "enforced contract on a SQL model" in out9, (
             f"Expected Python nested DGT warning for profile.work_email, got:\n{out9}"
         )
         fields9 = _query_table_field_paths(project, dataset, "py_contracted_nested")

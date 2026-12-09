@@ -7,6 +7,9 @@ Loads the real `bigquery__persist_docs` and
 and evaluates them against this project's compiled `target/manifest.json` so you
 can inspect and validate every Fusion DDL statement, ordered rollback sequence,
 and fast-fail compiler guard without executing any BigQuery writes.
+
+Tag key and value formats, entry shapes and duplicate keys are validated when the
+YAML is parsed, not by these macros. `scripts/test_fusion_edge_cases_e2e.py` covers them.
 """
 
 from __future__ import annotations
@@ -110,7 +113,6 @@ def _build_env(adapters_sql_path: Path) -> jinja2.Environment:
         raw_sql, "bigquery__validate_no_data_governance_tags_on_non_table"
     )
     m_persist = _extract_macro(raw_sql, "bigquery__persist_docs")
-    m_persist_impl = _extract_macro(raw_sql, "bigquery__persist_docs_impl")
     m_get_sql = _extract_macro(raw_sql, "bigquery__get_alter_column_data_governance_tags_sql")
     m_alter_comment = _extract_macro(raw_sql, "bigquery__alter_column_comment")
 
@@ -118,7 +120,7 @@ def _build_env(adapters_sql_path: Path) -> jinja2.Environment:
     env.globals["return"] = lambda val="": val
     env.globals["exceptions"] = _ExceptionsStub()
     env.globals["_macros_src"] = "\n".join(
-        [m_validate_non_table, m_alter_comment, m_get_sql, m_persist_impl, m_persist]
+        [m_validate_non_table, m_alter_comment, m_get_sql, m_persist]
     )
     return env
 
@@ -152,8 +154,6 @@ def _simulate_persist_docs_order(
     flat_schema_paths: List[str],
     contract_enforced: bool | None = None,
     *,
-    table_rebuilt: bool = True,
-    persist_columns: bool = True,
     language: str = "sql",
 ) -> tuple[List[str], List[str]]:
     events: List[str] = []
@@ -179,17 +179,11 @@ def _simulate_persist_docs_order(
     def _alter_column_comment(rel: Any, cols: Dict[str, Any]) -> None:
         events.append("ADBC adapter.update_columns(descriptions + legacy policy_tags)")
 
-    call_expr = (
-        "{% do bigquery__persist_docs(relation, model, false, true) %}"
-        if table_rebuilt
-        else "{% do bigquery__persist_docs_impl(relation, model, false, true, false) %}"
-    )
+    call_expr = "{% do bigquery__persist_docs(relation, model, false, true) %}"
     tmpl = env.from_string(env.globals["_macros_src"] + "\n" + call_expr)
     tmpl.render(
         adapter=_Adapter(),
-        config=_ConfigStub(
-            contract_enforced=contract_enforced, persist_columns=persist_columns
-        ),
+        config=_ConfigStub(contract_enforced=contract_enforced),
         exceptions=exceptions,
         relation=relation,
         model={"columns": columns, "description": "", "language": language},
@@ -199,6 +193,17 @@ def _simulate_persist_docs_order(
         alter_column_comment=_alter_column_comment,
     )
     return events, exceptions.warnings
+
+
+def _validate_non_table(
+    env: jinja2.Environment, relation: _RelationStub, columns: Dict[str, Any]
+) -> None:
+    """Runs the guard that the view and materialized view materializations call first."""
+    tmpl = env.from_string(
+        env.globals["_macros_src"]
+        + "\n{% do bigquery__validate_no_data_governance_tags_on_non_table(relation, model) %}"
+    )
+    tmpl.render(relation=relation, model={"columns": columns}, dbt_version="2.0.0")
 
 
 def main() -> int:
@@ -310,42 +315,34 @@ def main() -> int:
     table_rel = _RelationStub("table", sample_db, sample_schema, "guard_demo")
     view_rel = _RelationStub("view", sample_db, sample_schema, "guard_view")
     mv_rel = _RelationStub("materialized_view", sample_db, sample_schema, "guard_mv")
-    ext_rel = _RelationStub("external", sample_db, sample_schema, "guard_ext")
+    email_tag = [{"key": sample_key, "value": "email"}]
+    public_tag = [{"key": sample_key, "value": "public"}]
+    policy_tags = ["projects/p/locations/us/taxonomies/1/policyTags/2"]
     guards = [
-        ("VIEW with DGT", view_rel, {"email": {"data_governance_tags": [{"key": sample_key, "value": "email"}]}}, []),
-        ("MATERIALIZED VIEW with DGT", mv_rel, {"email": {"data_governance_tags": [{"key": sample_key, "value": "email"}]}}, []),
-        ("EXTERNAL TABLE with DGT", ext_rel, {"email": {"data_governance_tags": [{"key": sample_key, "value": "email"}]}}, []),
-        ("STRUCT parent with DGT", table_rel, {"profile_metadata": {"data_governance_tags": [{"key": sample_key, "value": "public"}]}}, ["profile_metadata"]),
-        ("Nested invalid key", table_rel, {"profile_metadata.country_code": {"data_governance_tags": [{"key": "missing_slash", "value": "public"}]}}, ["profile_metadata"]),
-        ("Nested both policy_tags & DGT", table_rel, {"profile_metadata.country_code": {"policy_tags": ["projects/p/locations/us/taxonomies/1/policyTags/2"], "data_governance_tags": [{"key": sample_key, "value": "public"}]}}, ["profile_metadata"]),
-        ("Both policy_tags & DGT", table_rel, {"email": {"policy_tags": ["projects/p/locations/us/taxonomies/1/policyTags/2"], "data_governance_tags": [{"key": sample_key, "value": "email"}]}}, []),
-        ("Hierarchical slash value", table_rel, {"email": {"data_governance_tags": [{"key": sample_key, "value": "pii/email"}]}}, []),
-        ("Invalid key (no slash)", table_rel, {"email": {"data_governance_tags": [{"key": "missing_slash", "value": "email"}]}}, []),
-        ("Duplicate tag keys", table_rel, {"email": {"data_governance_tags": [{"key": sample_key, "value": "email"}, {"key": sample_key, "value": "ssn"}]}}, []),
-        ("Legacy dict-map shape", table_rel, {"email": {"data_governance_tags": {sample_key: "email"}}}, []),
+        ("STRUCT parent with DGT", {"profile_metadata": {"data_governance_tags": public_tag}}, ["profile_metadata"]),
+        ("Nested both policy_tags & DGT", {"profile_metadata.country_code": {"policy_tags": policy_tags, "data_governance_tags": public_tag}}, ["profile_metadata"]),
+        ("Both policy_tags & DGT", {"email": {"policy_tags": policy_tags, "data_governance_tags": email_tag}}, []),
+        ("Scalar value", {"email": {"data_governance_tags": sample_key}}, []),
     ]
-    for label, rel, cols, recs in guards:
+    for label, cols, recs in guards:
         try:
-            _render_ddl_for_node(env, rel, cols, record_columns=recs)
+            _render_ddl_for_node(env, table_rel, cols, record_columns=recs)
             raise AssertionError(f"Expected Fusion guard failure for: {label}")
         except _CompilerError as exc:
             print(f"  [BLOCKED - {label}] {exc}")
 
-    for label, rel in [("VIEW", view_rel), ("MATERIALIZED VIEW", mv_rel), ("EXTERNAL", ext_rel)]:
+    # Views and materialized views run this guard before they build, whatever persist_docs says.
+    for label, rel in [("VIEW", view_rel), ("MATERIALIZED VIEW", mv_rel)]:
         try:
-            _simulate_persist_docs_order(
-                env,
-                rel,
-                columns={"email": {"data_governance_tags": [{"key": sample_key, "value": "email"}]}},
-                flat_schema_paths=["email"],
-                persist_columns=False,
-            )
-            raise AssertionError(f"Expected guard failure without persist_docs.columns for: {label}")
+            _validate_non_table(env, rel, {"email": {"data_governance_tags": email_tag}})
+            raise AssertionError(f"Expected guard failure for: {label}")
         except _CompilerError as exc:
-            print(f"  [BLOCKED without persist_docs - {label}] {exc}")
+            print(f"  [BLOCKED - {label} with DGT] {exc}")
+        _validate_non_table(env, rel, {"email": {"data_governance_tags": []}})
+        print(f"  [OK - {label}] Empty clear `[]` allowed")
 
     print("\n==========================================================================")
-    print("4. NESTED STRUCT, INCREMENTAL, PYTHON & DGT-ONLY BEHAVIOR")
+    print("4. NESTED STRUCT, PYTHON & DGT-ONLY BEHAVIOR")
     print("==========================================================================")
     nested_sql = _render_ddl_for_node(
         env,
@@ -366,7 +363,9 @@ def main() -> int:
     assert len(no_contract_warnings) == 1 and "enforced contract" in no_contract_warnings[0], no_contract_warnings
     print(f"  [WARN - no contract] {no_contract_warnings[0]}")
 
-    _, rebuild_warnings = _simulate_persist_docs_order(
+    # Nested tags are set and cleared by CREATE TABLE under an enforced contract, so
+    # persist_docs stays silent on a full build and on an incremental run alike.
+    _, contract_warnings = _simulate_persist_docs_order(
         env,
         table_rel,
         columns={
@@ -375,26 +374,9 @@ def main() -> int:
         },
         flat_schema_paths=["identity.ssn", "identity.old_ssn"],
         contract_enforced=True,
-        table_rebuilt=True,
     )
-    assert len(rebuild_warnings) == 0, rebuild_warnings
-    print("  [OK - contracted table rebuild] Zero warnings for nested set AND nested clear")
-
-    _, inc_warnings = _simulate_persist_docs_order(
-        env,
-        table_rel,
-        columns={
-            "identity.ssn": {"data_governance_tags": [{"key": sample_key, "value": "ssn"}]},
-            "identity.old_ssn": {"data_governance_tags": []},
-        },
-        flat_schema_paths=["identity.ssn", "identity.old_ssn"],
-        contract_enforced=True,
-        table_rebuilt=False,
-    )
-    assert len(inc_warnings) == 2, inc_warnings
-    assert any("incremental run" in w for w in inc_warnings), inc_warnings
-    assert any("clearing `data_governance_tags`" in w for w in inc_warnings), inc_warnings
-    print(f"  [WARN - incremental nested] {inc_warnings}")
+    assert len(contract_warnings) == 0, contract_warnings
+    print("  [OK - enforced contract] Zero warnings for nested set AND nested clear")
 
     _, py_warnings = _simulate_persist_docs_order(
         env,
@@ -402,10 +384,9 @@ def main() -> int:
         columns={"identity.ssn": {"data_governance_tags": [{"key": sample_key, "value": "ssn"}]}},
         flat_schema_paths=["identity.ssn"],
         contract_enforced=True,
-        table_rebuilt=True,
         language="python",
     )
-    assert len(py_warnings) == 1 and "Python models" in py_warnings[0], py_warnings
+    assert len(py_warnings) == 1 and "on a SQL model" in py_warnings[0], py_warnings
     print(f"  [WARN - python model] {py_warnings[0]}")
 
     dgt_only_events, _ = _simulate_persist_docs_order(

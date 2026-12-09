@@ -105,8 +105,8 @@ This loads the **exact `bigquery__persist_docs` and
 `bigquery__get_alter_column_data_governance_tags_sql` macros** directly from
 `../../dbt/crates/dbt-loader/src/dbt_macro_assets/dbt-bigquery/macros/adapters.sql`
 and verifies all generated `ALTER TABLE` statements, Fusion's 3-step ordered
-rollback sequence, nested `STRUCT` contract/warning behavior, and 9 fast-fail
-validation guards:
+rollback sequence, nested `STRUCT` contract/warning behavior, and the fast-fail
+guards that the macros raise (tag key and value formats are validated when the YAML is parsed):
 
 ```bash
 make preview-ddl PROJECT=<your-gcp-project-id> DATASET=<your-bq-dataset>
